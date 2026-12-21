@@ -1,0 +1,17 @@
+-r requirements.txt
+pytest==8.4.1
+iniconfig==2.3.0
+pluggy==1.6.0
+Pygments==2.19.2
+colorama==0.4.6
+packaging==25.0
+setuptools==80.9.0
+pyinstaller==6.16.0
+pyinstaller-hooks-contrib==2026.3
+altgraph==0.17.5
+pefile==2023.2.7
+pywin32-ctypes==0.2.3
+# Local fixture certificates for the real TLS handshake tests.
+cryptography==45.0.7
+cffi==2.1.1
+pycparser==2.22
