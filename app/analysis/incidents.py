@@ -336,10 +336,13 @@ class Book:
         last = getattr(self, "last_instant", None)
         if last is not None and last.data.get("domain") == f.get("domain") and                 last.data["start_ms"] - 5000 <= start <= (last.data["end_ms"] or start) + 5000:
             d = last.data
-            d["start_ms"] = min(d["start_ms"], start)
+            old_a, old_b = d["start_ms"], d["end_ms"]
+            # Only unobserved time counts as unknown; observed time between markers does not.
+            added = max(0, end - max(start, old_b)) + max(0, min(end, old_a) - start)
+            d["unknown_ms"] = d.get("unknown_ms", 0) + added
+            d["start_ms"] = min(old_a, start)
             d["first_failure_ms"] = d["start_ms"]
-            d["end_ms"] = d["first_recovery_ms"] = d["confirmed_recovery_ms"] = max(d["end_ms"], end)
-            d["unknown_ms"] = d["end_ms"] - d["start_ms"]
+            d["end_ms"] = d["first_recovery_ms"] = d["confirmed_recovery_ms"] = max(old_b, end)
             for text in f.get("evidence") or []:
                 add_unique(d.setdefault("evidence", []), text)
             return self._emit([last], None)
@@ -356,6 +359,13 @@ class Book:
         if len(self.closed) > MAX_CLOSED:
             self.closed = self.closed[-MAX_CLOSED:]
         return self._emit([inc], None)
+
+    def note(self, text: str) -> list[dict]:
+        out = []
+        for inc in self.open.values():
+            add_unique(inc.data.setdefault("missing", []), text)
+            out.append(inc)
+        return self._emit(out, None)
 
     def gap(self, a: int, b: int) -> list[dict]:
         out = []

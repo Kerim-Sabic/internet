@@ -551,6 +551,12 @@ def evaluate(eng, now: int) -> list[dict]:
                 f["missing"].append("Windows reported local port exhaustion; connection failures may be local.")
                 if f.get("confidence") in (CONF_CONFIRMED, CONF_STRONG):
                     f["confidence"] = CONF_PLAUSIBLE
+    if any(f["key"] == ("monitor", "load") for f in active):
+        for f in active:
+            if f.get("type") == "latency_shift":
+                f["missing"].append("The monitoring computer was heavily loaded; the latency rise "
+                                    "may be local.")
+                f["confidence"] = CONF_WEAK
     if eng.source_error_t is not None and now - eng.source_error_t <= 600_000:
         for f in active:
             f["missing"].append("Windows event log source was unavailable; event evidence may be incomplete.")

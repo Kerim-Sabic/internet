@@ -20,7 +20,8 @@ def test_scenario_monitoring_gap_is_monitor_fault_not_downtime():
     sim = Sim().run(40, f)
     inc = sim.one(domain="monitoring")
     assert inc["type"] == "stall" and inc["status"] == RECOVERED
-    assert inc["downtime_ms"] == 0 and inc["end_ms"] - inc["start_ms"] == 8000
+    # Point marker: 8 s between loop iterations = 7 s unobserved (one nominal 1 s tick subtracted).
+    assert inc["downtime_ms"] == 0 and inc["end_ms"] - inc["start_ms"] == 7000
     assert not sim.incidents(domain="internet")
 
 
@@ -31,8 +32,8 @@ def test_scenario_gap_inside_outage_counts_unknown_not_downtime():
             sim.extra.append(gap_row(sim.t, "scheduler_stall", wall_delta_ms=5000, monotonic_delta_ms=5000))
     sim = Sim().run(60, f)
     inc = sim.one(type="internet_path")
-    assert inc["unknown_ms"] == 5000
-    assert inc["downtime_ms"] == 30_000 - 5000
+    assert inc["unknown_ms"] == 4000
+    assert inc["downtime_ms"] == 30_000 - 4000
     assert any("unknown, not downtime" in m for m in inc["missing"])
 
 

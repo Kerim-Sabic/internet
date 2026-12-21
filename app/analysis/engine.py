@@ -73,7 +73,7 @@ class Engine:
         self.first_sample_t = None
         self.source_error_t = None
         self.stats = {"samples": 0, "late": 0, "gaps": 0, "clock_steps": 0, "feeds": 0,
-                      "ignored": 0, "quorum_rejected": 0}
+                      "ignored": 0, "quorum_rejected": 0, "clock_suspect": 0}
 
     # ----------------------------------------------------------------- public
     def feed(self, samples: list[dict], now_ms: int) -> list[dict]:
@@ -142,6 +142,13 @@ class Engine:
         elif kind == "router":
             self._router(s, t)
         elif kind in PROBE_KINDS:
+            delay = s.get("delay_ms")
+            if isinstance(delay, (int, float)) and delay > 2000:
+                self.busy.append(t)
+            if kind not in DERIVED and self._clock_suspect(s):
+                self.stats["clock_suspect"] += 1
+                s = {**s, "outcome": "TARGET_UNVERIFIED", "verification": "UNVERIFIED",
+                     "details": dict(details(s), clock_suspect=True)}
             if kind in ("tcp", "tcp6"):
                 self._epoch_note(s)
             elif kind == "internet" and s.get("outcome") != "SUCCESS":
@@ -154,6 +161,15 @@ class Engine:
             tr.update(s)
             self.stats["late"] += tr.late - before
         return []
+
+    @staticmethod
+    def _clock_suspect(s: dict) -> bool:
+        """Wall span of the check disagrees with its own monotonic runtime (elapsed_ms): the wall
+        clock moved during the check, so its timing cannot support a failure decision."""
+        el, a, b = s.get("elapsed_ms"), s.get("started_ms"), s.get("finished_ms")
+        if not all(isinstance(v, (int, float)) for v in (el, a, b)) or el <= 0:
+            return False
+        return abs((b - a) - el) > 2500
 
     @staticmethod
     def _epoch_key(s: dict) -> tuple | None:
@@ -230,11 +246,14 @@ class Engine:
     def _gap(self, s: dict, now: int) -> list[dict]:
         self.stats["gaps"] += 1
         a, b = gap_interval(s)
-        if b < a:
-            a, b = b, a
-        for tr in self.trackers.values():
-            tr.gap()
+        cat = details(s).get("category")
+        if b > a or cat in ("clock_adjustment", "restart", "recording_resumed"):
+            for tr in self.trackers.values():
+                tr.gap()
         out = self.book.gap(a, b) if b > a else []
+        if cat == "clock_adjustment":
+            out += self.book.note("The wall clock was adjusted during this incident; durations "
+                                  "spanning the adjustment are approximate.")
         out += self.book.instant(rules.gap_finding(self, s, a, b), a, b, now)
         return out
 

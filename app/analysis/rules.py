@@ -64,10 +64,19 @@ def gap_finding(eng, s: dict, a: int, b: int) -> dict:
     power = eng.recent_events(a - 120_000, b + 120_000, POWER_CATS)
     if reason == "clock_adjustment":
         title, bs, ftype = "System clock adjusted", "Sistemski sat je pomjeren", "clock_step"
+    elif reason == "recording_resumed":
+        title, bs, ftype = ("Recording was stopped — not monitored",
+                            "Snimanje je bilo zaustavljeno — bez nadzora", "not_recording")
+    elif reason in ("worker_error", "interface_discovery_error"):
+        title, bs, ftype = ({"worker_error": "Probe worker error",
+                             "interface_discovery_error": "Adapter discovery failed"}[reason],
+                            {"worker_error": "Greška radnika za provjere",
+                             "interface_discovery_error": "Otkrivanje adaptera nije uspjelo"}[reason],
+                            "monitor_fault")
     elif power:
         title, bs, ftype = ("Computer sleep or power change — monitoring gap",
                             "Spavanje ili promjena napajanja računara — prekid nadzora", "power")
-    elif reason in ("restart", "recording_resumed"):
+    elif reason == "restart":
         title, bs, ftype = ("Recorder restarted — monitoring gap",
                             "Snimanje ponovo pokrenuto — prekid nadzora", "restart")
     elif reason in ("scheduler_stall", "scheduler_overrun"):
@@ -75,7 +84,16 @@ def gap_finding(eng, s: dict, a: int, b: int) -> dict:
     else:
         title, bs, ftype = ("Monitoring gap — network state unknown",
                             "Prekid nadzora — stanje mreže nepoznato", "gap")
-    ev = [f"Monitor recorded '{reason}' covering {fmt_s(b - a)}."]
+    if b > a:
+        ev = [f"Monitor recorded '{reason}'; about {fmt_s(b - a)} was not observed."]
+    else:
+        ev = [f"Monitor recorded '{reason}' at this time (point marker, no unobserved span)."]
+    if reason == "clock_adjustment":
+        wall, mono = d.get("wall_delta_ms"), d.get("monotonic_delta_ms")
+        if isinstance(wall, (int, float)) and isinstance(mono, (int, float)):
+            step = wall - mono
+            ev.append(f"Wall clock moved {fmt_s(abs(step))} {'forward' if step > 0 else 'back'} while "
+                      f"{fmt_s(mono)} passed on the monotonic clock.")
     if eng.recent_events(a - 120_000, b + 120_000, ("clock", "clock_sync", "timezone")):
         ev.append("Windows recorded a clock change near the gap.")
     if power:
@@ -90,6 +108,10 @@ def gap_finding(eng, s: dict, a: int, b: int) -> dict:
                    else "Review Monitoring health if gaps repeat.",
                    timing={"first_failure_ms": a, "last_failure_ms": b},
                    extra={"unknown_ms": max(0, b - a), "gap_reason": reason})
+
+
+def _pct(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
 def monitor_findings(eng, now: int) -> list[dict]:
@@ -108,10 +130,24 @@ def monitor_findings(eng, now: int) -> list[dict]:
                            "Checks delayed — probe workers busy", "Provjere kasne — zauzeti radnici",
                            ["System"], "insufficient", CONF_CONFIRMED,
                            timing={"first_failure_ms": busy[0], "last_failure_ms": busy[-1]},
-                           evidence=[f"{len(busy)} checks skipped in the last minute because the "
-                                     "previous check was still running."],
+                           evidence=[f"{len(busy)} checks in the last minute were skipped (previous "
+                                     "check still running) or started more than 2 s late."],
                            missing=["Skipped checks are unknown time, not failures."],
                            action="Reduce other load on the computer or the number of devices."))
+    load = [h for h in eng.health if now - h[0] <= 60_000][-3:]
+    hot = [h for h in load if (_pct(h[2].get("cpu")) or 0) >= 90 or (_pct(h[2].get("memory")) or 0) >= 95]
+    if len(load) == 3 and len(hot) == 3:
+        out.append(finding(("monitor", "load"), "monitoring", "computer_load",
+                           "Monitoring computer heavily loaded", "Računar za nadzor je jako opterećen",
+                           ["System"], "insufficient", CONF_CONFIRMED,
+                           timing={"first_failure_ms": hot[0][0], "last_failure_ms": hot[-1][0]},
+                           evidence=["Last three health checks: CPU " +
+                                     ", ".join(f"{_pct(h[2].get('cpu')) or 0:.0f}%" for h in hot) +
+                                     "; memory " +
+                                     ", ".join(f"{_pct(h[2].get('memory')) or 0:.0f}%" for h in hot) + "."],
+                           missing=["Probe timing and measured latency may be affected by this "
+                                    "computer, not the network."],
+                           action="Close heavy programs on the monitoring computer."))
     bad = [h for h in eng.health if h[1] not in ("SUCCESS", None) and now - h[0] <= 60_000]
     if bad:
         out.append(finding(("monitor", "health"), "monitoring", "monitor_health",

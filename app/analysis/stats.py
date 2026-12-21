@@ -64,19 +64,44 @@ def weighted_percentile(pairs: list[tuple[float, float]], q: float) -> float | N
     return float(pairs[-1][0])
 
 
-def gap_interval(s: dict) -> tuple[int, int] | None:
-    """Unknown interval described by a monitoring gap row, if it can be bounded."""
+NOMINAL_TICK_MS = 1000  # app.monitor loop cadence; a normal iteration is one tick apart
+
+
+def _num(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def gap_interval(s: dict) -> tuple[int, int]:
+    """Unknown (unobserved) interval for an app.monitor gap marker.
+
+    Gap rows are point markers at detection time t (details.category + reason fields):
+      restart / recording_resumed  previous_ms            -> [previous_ms, t]
+      scheduler_stall              monotonic_delta_ms     -> [t - (delta - 1 tick), t]
+      clock_adjustment             wall/monotonic deltas  -> [t - (monotonic delta - 1 tick), t]
+                                   (the wall step itself is not unobserved time)
+      scheduler_overrun            late_ms                -> [t - late_ms, t]
+      anything else (worker_error, interface_discovery_error, busy) -> [t, t]
+    Optional explicit details.start_ms/end_ms are honoured if a producer supplies them.
+    """
     d = details(s)
     t = ts(s)
-    if "start_ms" in d and "end_ms" in d:
-        return int(d["start_ms"]), int(d["end_ms"])
-    if d.get("previous_ms"):
-        return int(d["previous_ms"]), t
-    for key in ("wall_delta_ms", "monotonic_delta_ms", "late_ms"):
-        v = d.get(key)
-        if isinstance(v, (int, float)) and v > 0:
-            return t - int(abs(v)), t
-    return t, t + int(s.get("interval_ms") or 1000)
+    if _num(d.get("start_ms")) is not None and _num(d.get("end_ms")) is not None:
+        a, b = int(d["start_ms"]), int(d["end_ms"])
+        return (a, b) if a <= b else (b, a)
+    prev = _num(d.get("previous_ms"))
+    if prev is not None and prev <= t:
+        return int(prev), t
+    cat = d.get("category")
+    if cat in ("scheduler_stall", "clock_adjustment"):
+        mono = _num(d.get("monotonic_delta_ms"))
+        if mono is None and cat == "scheduler_stall":
+            mono = _num(d.get("wall_delta_ms"))
+        lost = max(0, int(mono - NOMINAL_TICK_MS)) if mono is not None else 0
+        return t - lost, t
+    late = _num(d.get("late_ms"))
+    if late is not None and late > 0:
+        return t - int(late), t
+    return t, t
 
 
 def segments(samples: list[dict], *, degraded_above_ms: float | None = None):

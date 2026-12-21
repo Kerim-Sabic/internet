@@ -34,7 +34,7 @@ STATUSES, CONFIDENCES
 |---|---|
 | `id`, `title`, `title_bs` | Stable id; English title; Bosnian (ijekavian) title |
 | `domain` | internet, wan, gateway, lan, dns, https, wifi, ethernet, device, pos, printer, switch, router, system, monitoring, power |
-| `type` | Fine type, e.g. `ethernet_link_loss`, `wifi_link_loss`, `dock_removed`, `wifi_released`, `gateway_unreachable`, `gateway_loss`, `gateway_icmp`, `internet_path`, `internet_loss`, `internet_unverified`, `dual_path_internet` (with `same_gateway_address` bool), `target_refused`, `optical_loss`, `dns_only`, `dns_resolver`, `system_resolver`, `tls`, `application`, `https`, `partial_target`, `pos_unreachable`, `printer_unreachable`, `device_unreachable`, `dhcp`, `no_gateway`, `vpn`, `speed_reduction`, `interface_errors`, `switch_port_errors`, `weak_signal`, `roam_storm`, `latency_shift`, `address_conflict`, `gap`, `stall`, `restart`, `power`, `clock_step`, `workers_busy`, `monitor_health`, `port_exhaustion` |
+| `type` | Fine type, e.g. `ethernet_link_loss`, `wifi_link_loss`, `dock_removed`, `wifi_released`, `gateway_unreachable`, `gateway_loss`, `gateway_icmp`, `internet_path`, `internet_loss`, `internet_unverified`, `dual_path_internet` (with `same_gateway_address` bool), `target_refused`, `optical_loss`, `dns_only`, `dns_resolver`, `system_resolver`, `tls`, `application`, `https`, `partial_target`, `pos_unreachable`, `printer_unreachable`, `device_unreachable`, `dhcp`, `no_gateway`, `vpn`, `speed_reduction`, `interface_errors`, `switch_port_errors`, `weak_signal`, `roam_storm`, `latency_shift`, `address_conflict`, `gap`, `stall`, `restart`, `not_recording`, `power`, `clock_step`, `monitor_fault`, `workers_busy`, `computer_load`, `monitor_health`, `port_exhaustion` |
 | `status` | `HEALTHY`, `OBSERVING`, `DEGRADED`, `CONFIRMED FAILURE`, `RECOVERING`, `RECOVERED`, `INSUFFICIENT EVIDENCE` (incidents use the last five; trackers use all) |
 | `confidence` | `CONFIRMED`, `STRONGLY SUPPORTED`, `PLAUSIBLE`, `WEAK EVIDENCE`, `UNKNOWN` (exact strings, strongest first; `app.analysis.CONFIDENCES`). Never a percentage |
 | `paths` | Subset of `Ethernet`, `Wi-Fi`, `System` |
@@ -167,11 +167,35 @@ probe-based incidents; they are added as evidence.
 
 ## Monitor faults
 
-* `gap` rows become monitoring incidents for the gap interval (`start_ms/end_ms` details, else
-  `previous_ms`, else `wall_delta_ms`/`monotonic_delta_ms`/`late_ms` before the row time). Overlapping
-  or adjacent (≤5 s) gaps merge. Titles: stall, restart, clock adjustment, or power when Windows
-  power events are near. Gap time is unknown: it is subtracted from downtime of open incidents and
-  added to their `unknown_ms`; streak timing restarts after a gap.
+* `gap` rows from app.monitor are point markers at detection time `t` (`details.category` plus
+  reason fields). Unobserved span used by the engine and by `statistics()`:
+
+  | category | fields | unobserved span | incident type |
+  |---|---|---|---|
+  | `restart` | `previous_ms` | `[previous_ms, t]` | `restart` (or `power` near Windows power events) |
+  | `recording_resumed` | `previous_ms` | `[previous_ms, t]` | `not_recording` |
+  | `scheduler_stall` | `wall_delta_ms`, `monotonic_delta_ms` | `[t − (monotonic − 1000 ms), t]` (one nominal loop tick is observed time) | `stall` |
+  | `scheduler_overrun` | `late_ms` | `[t − late_ms, t]` | `stall` |
+  | `clock_adjustment` | `wall_delta_ms`, `monotonic_delta_ms` | `[t − (monotonic − 1000 ms), t]`, normally zero; the wall step itself is not unobserved time | `clock_step`; open incidents get "durations spanning the adjustment are approximate" |
+  | `worker_error`, `interface_discovery_error`, others | — | none (point) | `monitor_fault` |
+
+  Optional explicit `start_ms`/`end_ms` are honoured if a producer ever supplies them. Overlapping or
+  nearby (≤5 s) markers merge into one incident; its `unknown_ms` sums only unobserved spans.
+  Unobserved time is subtracted from downtime of open incidents and added to their `unknown_ms`;
+  streak timing restarts after a gap with a span, a clock adjustment or a restart (point faults do
+  not delay recovery).
+* Probe rows whose wall span disagrees with their own monotonic runtime
+  (`|(finished_ms − started_ms) − elapsed_ms| > 2.5 s`) are treated as unknown for failure decisions
+  (`details.clock_suspect`, `stats["clock_suspect"]`). Derived quorum rows are exempt (their
+  `elapsed_ms` is the maximum of the batch).
+* Probe rows starting more than 2 s late (`delay_ms`, monotonic lateness against the scheduled due
+  time) count with skipped "worker busy" rows toward the `workers_busy` monitoring incident
+  (≥6 in a minute).
+* Health rows (`outcome` SUCCESS, details `cpu`, `memory`, `available_memory`, `disk_free`,
+  `disk_percent`, `battery`, `ac`, `process_rss`, `pid`): CPU ≥ 90 % or memory ≥ 95 % in the last
+  three health rows (within 60 s) gives `computer_load` (INSUFFICIENT EVIDENCE) and lowers any
+  concurrent `latency_shift` to WEAK EVIDENCE; `ac: false` is mentioned on gap incidents. These are
+  monitor-side heuristics about the monitoring computer, not network thresholds.
 * `now_ms` moving back by more than 2 s is a clock step (instant monitoring incident).
 * No observation for `stall_seconds` → live "Monitoring stalled" incident (INSUFFICIENT
   EVIDENCE) until rows resume.
@@ -179,7 +203,7 @@ probe-based incidents; they are added as evidence.
   incident turns INSUFFICIENT EVIDENCE; after `unresolved_seconds` it is closed with
   `interrupted=True`, `end_ms=last_failure_ms` and no recovery time. Recovery is never inferred
   from silence.
-* ≥6 "worker busy" rows in a minute, non-SUCCESS health rows and port exhaustion are monitoring
+* Non-SUCCESS health rows (not produced today) and Windows port exhaustion are monitoring
   incidents (INSUFFICIENT EVIDENCE).
 
 ## statistics() for one series
@@ -249,8 +273,10 @@ episode is not site-qualified, `site_excluded` is set and the episode stays excl
 * Router rows: `los` bool, `wan` string (`down`/`disconnected` mean down). Switch rows: one row per
   port with `port`, `error_delta`, `link` (as app.monitor.equipment emits them). Port-to-adapter
   mapping is unknown to the engine and stated as missing.
-* `scheduler_stall` gaps use the whole wall delta as unknown, slightly overstating unknown time
-  (never downtime).
+* `Sample.elapsed_ms` is the check's own monotonic runtime and `delay_ms` its monotonic start
+  lateness (confirmed by the lead from app/collector.py and app/monitor.py).
+* The recorder loop cadence is 1 s (`stats.NOMINAL_TICK_MS`); if it changes, the stall span changes
+  with it.
 
 ## Tests
 
@@ -261,6 +287,8 @@ POS/printer, DHCP, VPN, speed, Wi-Fi signal/roam, interface errors, switch, opti
 unconfirmed site, unverified/no-baseline, Windows DNS), `test_analysis_monitor.py` (gaps, power,
 clock step, stalls, interrupted evidence, out-of-order, late rows, determinism, latency shift,
 jitter, bounded memory over 3 weeks, flapping), `test_analysis_stats.py`,
+`test_analysis_shapes.py` (exact app.monitor gap markers, clock adjustment, point faults,
+restart/stopped recording, clock-suspect rows, late starts, health load),
 `test_analysis_evidence.py` (refusals, single destination, quorum re-check, GUID/index/session/
 epoch/alignment for two paths, gateway-address wording, identity resets, site flags),
 `test_analysis_integration.py` (real app.monitor/app.policy row builders, Writer.analyze, SQLite
